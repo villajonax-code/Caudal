@@ -1,0 +1,11 @@
+target/
+.godot/
+android/
+*.apk
+*.aab
+*.exe
+*.keystore
+*.jks
+export_credentials.cfg
+*.ogg
+*.ogg.import
