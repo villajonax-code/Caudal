@@ -2,10 +2,11 @@
 
 Agua en tiempo real para Godot 4.8: ríos, lagos, cascadas y mar con una sola simulación.
 
-[![Video de Caudal: tocá para verlo completo](medios/caudal.webp)](medios/caudal.mp4)
+[![Video de Caudal: tocá para verlo completo](medios/caudal.webp)](docs/VIDEO.md)
 
-**[Ver el video completo](medios/caudal.mp4)** (2:17, sin audio; también [en 1280×576, para descargar](medios/caudal_1280.mp4?raw=true)): el valle se llena desde seco, la
-cascada de varios ángulos, el mar, un barco, bombas y un río desviado.
+**[Ver el video completo](docs/VIDEO.md)** o [descargarlo en MP4](medios/caudal.mp4?raw=true) (2:17, sin
+audio): el valle se llena desde seco, la cascada de varios ángulos, el mar, un barco,
+bombas y un río desviado.
 
 El agua corre por el terreno, rodea piedras, se desvía si cavás, erosiona, reacciona a
 bombas y lleva barcos. La cascada no es una textura ni partículas: es la misma agua y la
