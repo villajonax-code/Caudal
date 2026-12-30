@@ -5,9 +5,9 @@ fn main() {
     let mut s = Sim::with_ground(demo::N, demo::DX, w.bed.clone(), w.ground.clone());
     s.add_spring(36.0, 27.0, 2.5);
     let p = Params::default();
-    for k in 0..6 {
+    for k in 0..2 {
         for _ in 0..3600 { s.step(&p); }
-        let mut f = Surface::new(&s, w.light.clone());
+        let mut f = Surface::new(&s, w.light.clone()); f.opaque = std::env::var("HONDO").map(|v| v.parse().unwrap()).unwrap_or(0.0);
         let mut fr = Frame::default();
         let v = View { eye: [120.0, 45.0, 120.0], ..Default::default() };
         f.build(&s, &v, &mut fr);

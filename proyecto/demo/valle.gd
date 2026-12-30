@@ -7,7 +7,7 @@ var agua: CaudalWater
 var suelo: CaudalTerrain
 var fx: CaudalEfectos
 var sonido: CaudalSonido
-var oceano: MeshInstance3D
+var oceano: Node3D
 var mat_mar: ShaderMaterial
 var usa := Usa.MANANTIAL
 ## Tamaño de bombas, piedras y pincel, 0.4 .. 2.
@@ -47,6 +47,9 @@ var _caidas := {}
 var _barcos := {}
 var _mallas_piedra := []
 var mat_obj: ShaderMaterial
+var mat_piedra: ShaderMaterial
+var vista: CaudalVista
+var lienzo: CaudalLienzo
 var barco_activo := -1
 var mando := Vector2.ZERO
 var _mando_t := -9.0
@@ -56,6 +59,11 @@ var _pincel_t := 0.0
 var _pide := {}
 var _ritmo_t := 0.0
 var _hilo: Thread
+## Cámara puesta a mano (videos y mediciones): ojo y punto que mira.
+## Hasta acá el reflejo usa los árboles enteros; más lejos, los simples.
+const CORTE_ESPEJO := 34.0
+var toma_ojo := Vector3.INF
+var toma_mira := Vector3.ZERO
 
 func _ready() -> void:
 	cam = Camera3D.new()
@@ -64,6 +72,10 @@ func _ready() -> void:
 	cam.far = 1400.0
 	add_child(cam)
 	cam.make_current()
+	lienzo = CaudalLienzo.new()
+	lienzo.camara = cam
+	lienzo.escala = 0.8 if OS.has_feature("mobile") else 1.0
+	add_child(lienzo)
 	ui = CaudalPanel.new()
 	ui.escena = self
 	var capa := CanvasLayer.new()
@@ -81,6 +93,8 @@ func _ready() -> void:
 	listo = true
 	ui.listo()
 	# Medición sin manos: godot ... -- auto
+	if "medir" in OS.get_cmdline_user_args():
+		add_child(load("res://pruebas/medicion.gd").new())
 	if "auto" in OS.get_cmdline_user_args():
 		_automatico()
 
@@ -127,24 +141,16 @@ func _armar() -> void:
 	add_child(afuera)
 	mats.append(mt)
 	_objetos()
-	var esfera := SphereMesh.new()
-	esfera.radius = 900.0
-	esfera.height = 1800.0
-	esfera.radial_segments = 24
-	esfera.rings = 12
-	var cielo := MeshInstance3D.new()
+	afuera.layers |= CaudalVista.CAPA_ESPEJO
+	var cielo := CaudalCielo.new()
 	cielo.name = "Cielo"
-	cielo.mesh = esfera
-	var mc := _mat("res://demo/cielo.gdshader")
-	mc.set_shader_parameter("trama", trama)
-	mc.render_priority = -100
-	cielo.material_override = mc
 	cielo.position = Vector3(128, 0, 128)
+	cielo.layers |= CaudalVista.CAPA_ESPEJO
 	add_child(cielo)
+	cielo.armar(trama)
 
 	mat_agua = _mat("res://addons/caudal/shaders/agua.gdshader")
 	mat_agua.set_shader_parameter("trama", trama)
-	mats.append(mat_agua)
 	agua = CaudalWater.new()
 	add_child(agua)
 	agua.setup(valle.ground(), valle.ground(), valle.light(), valle.size(), valle.cell())
@@ -166,19 +172,37 @@ func _armar() -> void:
 	mat_mar = _mat("res://addons/caudal/shaders/agua.gdshader")
 	mat_mar.set_shader_parameter("trama", trama)
 	mat_mar.set_shader_parameter("mar", 1.0)
-	mats.append(mat_mar)
-	var mo := ArrayMesh.new()
-	mo.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, valle.ocean())
-	oceano = MeshInstance3D.new()
-	oceano.mesh = mo
-	oceano.material_override = mat_mar
-	oceano.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# El mar de afuera en dos mallas: la honda va opaca y no paga lo que tapa.
+	oceano = Node3D.new()
 	oceano.visible = false
 	add_child(oceano)
+	var mallas_mar := []
+	for hondo in [false, true]:
+		var mo := ArrayMesh.new()
+		mo.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, valle.ocean(hondo))
+		var no := MeshInstance3D.new()
+		no.mesh = mo
+		no.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		oceano.add_child(no)
+		mallas_mar.append(no)
+
+	vista = CaudalVista.new()
+	add_child(vista)
+	vista.celda = valle.cell()
+	vista.lienzo = lienzo
+	vista.preparar(agua, cam, trama)
+	vista.sumar_agua(mat_agua)
+	mallas_mar[0].material_override = mat_mar
+	mallas_mar[1].material_override = vista.sumar_mar(mat_mar)
+	vista.sumar_suelo(suelo, mt)
+	vista.sumar_fondo(mat_piedra)
+	vista.sumar_fondo(mat_obj)
 
 	fx = CaudalEfectos.new()
 	fx.trama = trama
+	fx.mat_agua = mat_piedra
 	add_child(fx)
+	vista.reflejar(fx)
 	sonido = CaudalSonido.new()
 	sonido.agua = agua
 	add_child(sonido)
@@ -191,6 +215,12 @@ func _mat(ruta: String) -> ShaderMaterial:
 func _objetos() -> void:
 	mat_obj = _mat("res://demo/objeto.gdshader")
 	mats.append(mat_obj)
+	# Lo que toca el agua se moja; los árboles no pagan esa cuenta.
+	mat_piedra = ShaderMaterial.new()
+	mat_piedra.shader = Shader.new()
+	mat_piedra.shader.code = mat_obj.shader.code.replace("shader_type spatial;", "shader_type spatial;\n#define MOJA")
+	mat_piedra.set_shader_parameter("techo", 1.15)
+	mats.append(mat_piedra)
 	# Por sectores: lo que no se ve no se dibuja.
 	var sector := 32.0
 	var grupos := {}
@@ -241,13 +271,25 @@ func _objetos() -> void:
 				grupos[k][i][3].mm.append(mm)
 			var n := MultiMeshInstance3D.new()
 			n.multimesh = mm
-			n.material_override = mat_obj
+			n.material_override = mat_obj if k.z < 10 else mat_piedra
 			n.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			# La distancia se mide al centro del sector, de 32 m.
 			var corte := [0.0, 34.0, 88.0, 420.0] if k.z < 10 else [0.0, 30.0, 70.0, 170.0]
 			n.visibility_range_begin = corte[nivel]
 			n.visibility_range_end = corte[nivel + 1]
 			add_child(n)
+			# En el reflejo, los mismos árboles y piedras con menos caras.
+			var ne := [CORTE_ESPEJO, 0.0, 420.0] if k.z < 10 else [0.0, 170.0, 0.0]
+			if ne[nivel] > 0.0:
+				var e := MultiMeshInstance3D.new()
+				e.multimesh = mm
+				e.material_override = n.material_override
+				e.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				e.layers = CaudalVista.CAPA_ESPEJO
+				if k.z < 10 and nivel == 2:
+					e.visibility_range_begin = CORTE_ESPEJO
+				e.visibility_range_end = ne[nivel]
+				add_child(e)
 
 ## Árboles de afuera del mapa: solo la versión de lejos, por sectores grandes.
 func _bosque_lejano(mallas: Dictionary) -> void:
@@ -273,6 +315,7 @@ func _bosque_lejano(mallas: Dictionary) -> void:
 		n.material_override = mat_obj
 		n.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		n.visibility_range_end = 520.0
+		n.layers |= CaudalVista.CAPA_ESPEJO
 		add_child(n)
 
 # --- Agua -------------------------------------------------------------------
@@ -346,7 +389,8 @@ func tirar_piedra(p: Vector3) -> void:
 
 func poner_barco(p: Vector3) -> void:
 	var id := _nuevo_id()
-	var b := CaudalModelos.barco(mat_obj)
+	var b := CaudalModelos.barco(mat_piedra)
+	vista.reflejar(b)
 	b.visible = false
 	add_child(b)
 	_barcos[id] = {"nodo": b, "v": Vector3.ZERO, "flota": 0.0}
@@ -405,7 +449,8 @@ func _piedra_nodo(id: int) -> MultiMeshInstance3D:
 		mm.set_instance_transform(0, Transform3D.IDENTITY)
 		var n := MultiMeshInstance3D.new()
 		n.multimesh = mm
-		n.material_override = mat_obj
+		n.material_override = mat_piedra
+		n.layers |= CaudalVista.CAPA_ESPEJO
 		add_child(n)
 		_caidas[id] = n
 	return _caidas[id]
@@ -481,7 +526,13 @@ func _cuerpos(dt: float) -> void:
 					n.basis = Basis(Vector3.UP, b[i + 5]) * Basis(Vector3.RIGHT, b[i + 6]) * Basis(Vector3.BACK, -b[i + 7])
 					q.v = Vector3(b[i + 8], b[i + 9], b[i + 10])
 					q.flota = b[i + 11]
+	fx.gotas_propias = not vista.capas.gotas
 	fx.bombas(bombas, dt)
+	vista.agitado = not b.is_empty() or fx.activo()
+	vista.cosas.clear()
+	for q in _barcos.values():
+		vista.cosas.append(Vector4(q.nodo.position.x, q.nodo.position.y + 0.8, q.nodo.position.z, 2.6))
+	vista.cosas.append_array(fx.sueltas())
 	# Manejo: la palanca o las flechas.
 	var m := mando
 	if m == Vector2.ZERO:
@@ -626,7 +677,8 @@ func _process(dt: float) -> void:
 	lejos = clampf(lejos, 1.6, 420.0)
 	foco.x = clampf(foco.x, 2.0, lado - 2.0)
 	foco.z = clampf(foco.z, 2.0, lado - 2.0)
-	foco.y = agua.ground_height(foco.x, foco.z) + 0.6
+	# Se mira la superficie del agua, no el fondo.
+	foco.y = maxf(agua.ground_height(foco.x, foco.z) + 0.6, agua.water_height(foco.x, foco.z))
 	if oceano.visible:
 		foco.y = maxf(foco.y, oceano.position.y)
 	_cuerpos(dt)
@@ -652,8 +704,12 @@ func _process(dt: float) -> void:
 	oceano.visible = st.sea_level > -1000.0
 	if oceano.visible:
 		oceano.position.y = st.sea_level
-		mat_mar.set_shader_parameter("mar_tiempo", st.sea_time)
-		mat_mar.set_shader_parameter("mar_alto", agua.sea_waves * clampf(1.0 - (agua.sea_level - st.sea_level) * 0.7, 0.0, 1.0))
+		vista.nivel_mar = st.sea_level
+	else:
+		vista.nivel_mar = -1.0e6
+	if oceano.visible:
+		vista.ajustar("mar_tiempo", st.sea_time)
+		vista.ajustar("mar_alto", agua.sea_waves * clampf(1.0 - (agua.sea_level - st.sea_level) * 0.7, 0.0, 1.0))
 	var s := 1.0 - exp(-dt * 13.0)
 	_g = lerpf(_g, giro, s)
 	_a = lerpf(_a, alza, s)
@@ -669,10 +725,16 @@ func _process(dt: float) -> void:
 		sacudon *= exp(-dt * 5.0)
 		var q := Time.get_ticks_msec() * 0.05
 		ojo += Vector3(sin(q * 1.3), sin(q * 1.9), sin(q * 1.6)) * sacudon * 0.022 * minf(_l, 40.0)
+	if toma_ojo.is_finite():
+		ojo = toma_ojo
+		_f = toma_mira
+		_l = ojo.distance_to(_f)
 	cam.position = ojo
 	# De lejos la bruma se aclara: el valle entero se tiene que leer.
+	vista.bruma = 0.17 / maxf(_l, 78.0)
 	for m in mats:
-		m.set_shader_parameter("bruma", 0.17 / maxf(_l, 78.0))
+		m.set_shader_parameter("bruma", vista.bruma)
+	vista.ajustar("bruma", vista.bruma)
 	cam.look_at(_f, Vector3.UP)
 	cam.near = clampf(_l * 0.02, 0.08, 1.0)
 	for i in marcas.size():

@@ -2,10 +2,14 @@ use crate::terrain::CaudalTerrain;
 use caudal_nucleo::bodies::{Event, Shot, What, BOMB, STONE};
 use caudal_nucleo::ground::Rock;
 use caudal_nucleo::sim::{Params, Sim, TILE};
+use caudal_nucleo::ripple::{Ripples, W as RIPPLE_W};
+use caudal_nucleo::spray::{Spray, FLOATS, MAX as MAX_DROPS};
+use caudal_nucleo::watermap::{half, unhalf, Mirror, WaterMap};
 use caudal_nucleo::surface::{Frame, Page, Surface, View, ATTR_STRIDE, PAGE_INDEX, PAGE_VERTS};
 use godot::classes::mesh::{ArrayFormat, ArrayType, PrimitiveType};
 use godot::classes::image::Format;
-use godot::classes::{ArrayMesh, Image, INode3D, Material, Node3D, RenderingServer};
+use godot::classes::rendering_server::MultimeshTransformFormat;
+use godot::classes::{ArrayMesh, Image, ImageTexture, INode3D, Material, Node3D, QuadMesh, RenderingServer};
 use godot::prelude::*;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -27,6 +31,10 @@ enum Cmd {
     NoBoats,
     Restore(Vec<Rock>),
     Pick(i32, [f32; 3], [f32; 3]),
+    Save,
+    Load(Vec<u8>),
+    /// Anillo en el agua: x, z, radio y alto en metros.
+    Ripple(f32, f32, f32, f32),
     /// Avanza justo este tiempo y entrega la malla: para grabar video cuadro a cuadro.
     Advance(f32),
 }
@@ -80,6 +88,103 @@ struct Shared {
     quit: bool,
     sea: (bool, f32, f32),
     news: News,
+    want: Want,
+    fwd: [f32; 3],
+    saved: Option<Vec<u8>>,
+}
+
+/// Agregados que el juego pidió. Apagados no cuestan nada.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Want {
+    map: bool,
+    ripples: bool,
+    /// Cantidad de gotas, 0 = ninguna.
+    spray: f32,
+    opaque: f32,
+}
+
+/// Mapa de nivel, ondas finas, gotas y espejo: acompañan a la simulación en su hilo.
+struct Extras {
+    map: WaterMap,
+    rip: Ripples,
+    spray: Spray,
+    mirror: Mirror,
+    map_t: f32,
+    turn: u32,
+    had: Want,
+}
+
+impl Extras {
+    fn new(sim: &Sim) -> Self {
+        Extras { map: WaterMap::new(sim), rip: Ripples::new(), spray: Spray::new(), mirror: Mirror::default(), map_t: 0.0, turn: 0, had: Want::default() }
+    }
+
+    fn step(&mut self, sim: &Sim, w: Want, eye: [f32; 3], dt: f32) {
+        if w.ripples {
+            self.rip.step(sim, dt);
+        }
+        if w.spray > 0.0 {
+            self.spray.step(sim, &mut self.rip, eye, w.spray, dt);
+        }
+        self.map_t += dt;
+    }
+
+    fn draw(&mut self, sim: &Sim, surf: &Surface, w: Want, view: &View, fwd: [f32; 3], f: &mut Frame) {
+        let x = &mut f.extra;
+        x.map.clear();
+        x.ripple.clear();
+        x.drops.clear();
+        if w.map {
+            if !self.had.map {
+                self.map = WaterMap::new(sim);
+            }
+            // El nivel cambia despacio: una malla sí y una no alcanza.
+            self.turn = self.turn.wrapping_add(1);
+            if (self.turn % 2 == 0 || !self.had.map) && self.map.update(sim, std::mem::take(&mut self.map_t)) {
+                x.map.extend_from_slice(&self.map.bytes);
+                x.damp.clear();
+                x.damp.extend_from_slice(&self.map.damp_tile);
+            }
+            self.mirror.pick(sim, &surf.vis, view.eye);
+            x.mirror = [self.mirror.level, self.mirror.weight];
+            x.tiles.clear();
+            let ts = TILE as f32 * sim.dx;
+            for &t in &surf.vis {
+                let t = t as usize;
+                let (ti, tj) = (t % sim.tn, t / sim.tn);
+                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                for (a, b) in [(1, 1), (14, 1), (1, 14), (14, 14), (8, 8), (8, 1), (1, 8), (14, 8), (8, 14)] {
+                    let k = (tj * TILE + b) * sim.n + ti * TILE + a;
+                    if sim.h[k] > 0.03 {
+                        lo = lo.min(sim.eta[k]);
+                        hi = hi.max(sim.eta[k]);
+                    }
+                }
+                if hi >= lo {
+                    x.tiles.push([(ti as f32 + 0.5) * ts, (tj as f32 + 0.5) * ts, lo, hi]);
+                }
+            }
+        }
+        if w.ripples {
+            self.rip.follow(sim, view.eye, fwd);
+            let a = self.rip.area();
+            let on = self.rip.on && !self.rip.calm();
+            if on && self.rip.draw() {
+                x.ripple.extend_from_slice(&self.rip.bytes);
+            }
+            x.ripple_area = [a[0], a[1], a[2], if on { 1.0 } else { 0.0 }];
+        } else {
+            x.ripple_area = [0.0; 4];
+            self.rip.on = false;
+        }
+        if w.spray > 0.0 {
+            self.spray.draw();
+            x.drops.extend_from_slice(&self.spray.rows);
+        } else if !self.spray.is_empty() {
+            self.spray.clear();
+        }
+        self.had = w;
+    }
 }
 
 struct Link {
@@ -185,8 +290,9 @@ fn worker(link: Arc<Link>, mut sim: Sim, light: Vec<f32>) {
     let mut frame = Frame::default();
     let mut vol_t = 0u32;
     let mut manual = 0.0f32;
+    let mut ex = Extras::new(&sim);
     loop {
-        let (cmds, p, speed, paused, view, rev, want, hz);
+        let (cmds, p, speed, paused, view, rev, want, hz, add, fwd);
         {
             let mut g = link.m.lock().unwrap();
             if g.quit {
@@ -200,6 +306,8 @@ fn worker(link: Arc<Link>, mut sim: Sim, light: Vec<f32>) {
             rev = g.view_rev;
             want = g.ready.is_none();
             hz = g.mesh_hz;
+            add = g.want;
+            fwd = g.fwd;
             sim.sea.on = g.sea.0;
             sim.sea.target = g.sea.1;
             sim.sea.height = g.sea.2;
@@ -211,9 +319,12 @@ fn worker(link: Arc<Link>, mut sim: Sim, light: Vec<f32>) {
                     manual += t * speed;
                     while manual >= p.dt {
                         sim.step(&p);
+                        ex.step(&sim, add, view.eye, p.dt);
                         manual -= p.dt;
                     }
-                    surf.build(&sim, &view, &mut frame);
+                    surf.opaque = add.opaque;
+            surf.build(&sim, &view, &mut frame);
+                    ex.draw(&sim, &surf, add, &view, fwd, &mut frame);
                     st.steps = sim.step_count;
                     st.volume = sim.volume();
                     st.sea_level = sim.sea.level;
@@ -224,6 +335,7 @@ fn worker(link: Arc<Link>, mut sim: Sim, light: Vec<f32>) {
                     let mut g = link.m.lock().unwrap();
                     g.stats = st;
                     collect(&mut sim, &mut g.news, speed, manual, &mut touched, 0.02);
+                    ex.spray.events_taken();
                     let next = g.spare.pop().unwrap_or_default();
                     g.ready = Some(std::mem::replace(&mut frame, next));
                 }
@@ -248,6 +360,20 @@ fn worker(link: Arc<Link>, mut sim: Sim, light: Vec<f32>) {
                     let p = sim.pick(o, d);
                     link.m.lock().unwrap().news.picks.push((id, p));
                 }
+                Cmd::Save => {
+                    let b = sim.save();
+                    let mut g = link.m.lock().unwrap();
+                    g.saved = Some(b);
+                    link.cv.notify_all();
+                }
+                Cmd::Load(b) => {
+                    if sim.load(&b) {
+                        surf.invalidate();
+                        ex.spray.clear();
+                        acc = 0.0;
+                    }
+                }
+                Cmd::Ripple(x, z, r, h) => ex.rip.add(x, z, r, h),
                 Cmd::Spring(x, z, r) => sim.add_spring(x, z, r),
                 Cmd::ClearSprings => sim.springs.clear(),
                 Cmd::Reset => {
@@ -270,6 +396,10 @@ fn worker(link: Arc<Link>, mut sim: Sim, light: Vec<f32>) {
                 sim.step(&p);
                 acc -= p.dt;
                 done += 1;
+                // Con el tiempo acelerado los adornos siguen a su ritmo.
+                if speed <= 2.0 || done == 1 {
+                    ex.step(&sim, add, view.eye, p.dt);
+                }
                 if now.elapsed() > budget {
                     let lost = (acc / p.dt).floor();
                     acc -= lost * p.dt;
@@ -309,12 +439,15 @@ fn worker(link: Arc<Link>, mut sim: Sim, light: Vec<f32>) {
             }
             let mut g = link.m.lock().unwrap();
             collect(&mut sim, &mut g.news, speed, acc, &mut touched, if slow { 0.03 } else { 0.12 });
+            ex.spray.events_taken();
         }
-        let dirty = mesh_step != sim.step_count || mesh_view != rev;
+        let dirty = mesh_step != sim.step_count || mesh_view != rev || ex.had != add;
         if want && dirty && last_mesh.elapsed().as_secs_f32() > 0.92 / hz {
             let t = Instant::now();
             last_mesh = t;
+            surf.opaque = add.opaque;
             surf.build(&sim, &view, &mut frame);
+            ex.draw(&sim, &surf, add, &view, fwd, &mut frame);
             mesh_step = sim.step_count;
             mesh_view = rev;
             st.mesh_ms += 0.1 * (t.elapsed().as_secs_f32() * 1000.0 - st.mesh_ms);
@@ -338,6 +471,7 @@ struct PageGpu {
     mesh: [Gd<ArrayMesh>; RING],
     /// Índices escritos la última vez en cada malla: el resto queda en cero.
     idx: [usize; RING],
+    kind: u8,
 }
 
 /// Agua simulada sobre un mapa de alturas.
@@ -378,12 +512,33 @@ struct CaudalWater {
     /// Altura de las olas del mar, m.
     #[export]
     sea_waves: f32,
+    /// Mantiene `level_texture()` y `reflection_level()` al día. Lo usan el fondo y el espejo.
+    #[export]
+    water_map: bool,
+    /// Ondas finas cerca de la cámara: gotas, barcos, piedras y `add_ripple`.
+    #[export]
+    ripples: bool,
+    /// Gotas que se desprenden del agua, 0 = ninguna. Hace falta `set_spray_material`.
+    #[export]
+    spray: f32,
+    /// Hondura desde la que el agua se dibuja opaca, con `set_deep_material`. 0 = nunca.
+    #[export]
+    opaque_depth: f32,
+    /// Capas de visibilidad de las gotas.
+    #[export]
+    spray_layers: u32,
+    /// Capas de visibilidad de la malla del agua.
+    #[export]
+    #[var(get = get_layers, set = set_layers)]
+    layers: u32,
     /// Terreno que se redibuja cuando el suelo cambia.
     #[export]
     terrain: Option<Gd<CaudalTerrain>>,
     bodies: Vec<Row>,
     bodies_at: Option<Instant>,
     material: Option<Gd<Material>>,
+    /// Materiales por tipo de página: cascada y agua honda. Vacío = el común.
+    other: [Option<Gd<Material>>; 2],
     link: Option<Arc<Link>>,
     thread: Option<std::thread::JoinHandle<()>>,
     pages: Vec<PageGpu>,
@@ -396,6 +551,22 @@ struct CaudalWater {
     dx: f32,
     last_eye: Vector3,
     last_dir: Vector3,
+    map_tex: Option<Gd<ImageTexture>>,
+    rip_tex: Option<Gd<ImageTexture>>,
+    map_bytes: Vec<u8>,
+    rip_area: [f32; 4],
+    mirror: [f32; 2],
+    tiles: Vec<[f32; 4]>,
+    ground_tex: Option<Gd<ImageTexture>>,
+    ground_dirty: bool,
+    drops: Option<Drops>,
+    spray_material: Option<Gd<Material>>,
+}
+
+struct Drops {
+    inst: Rid,
+    multi: Rid,
+    _quad: Gd<QuadMesh>,
 }
 
 #[godot_api]
@@ -414,10 +585,17 @@ impl INode3D for CaudalWater {
             sea: false,
             sea_level: 0.0,
             sea_waves: 0.5,
+            water_map: false,
+            ripples: false,
+            spray: 0.0,
+            layers: 1,
+            opaque_depth: 0.0,
+            spray_layers: 1,
             terrain: None,
             bodies: Vec::new(),
             bodies_at: None,
             material: None,
+            other: [None, None],
             link: None,
             thread: None,
             pages: Vec::new(),
@@ -430,6 +608,16 @@ impl INode3D for CaudalWater {
             dx: 1.0,
             last_eye: Vector3::ZERO,
             last_dir: Vector3::ZERO,
+            map_tex: None,
+            rip_tex: None,
+            map_bytes: Vec::new(),
+            rip_area: [0.0; 4],
+            mirror: [0.0; 2],
+            tiles: Vec::new(),
+            ground_tex: None,
+            ground_dirty: false,
+            drops: None,
+            spray_material: None,
         }
     }
 
@@ -602,6 +790,9 @@ impl CaudalWater {
                 quit: false,
                 sea: (false, 0.0, 0.5),
                 news: News::default(),
+                want: Want::default(),
+                fwd: [0.0, 0.0, -1.0],
+                saved: None,
             }),
             cv: Condvar::new(),
         });
@@ -621,14 +812,174 @@ impl CaudalWater {
         Some(im)
     }
 
+    /// Red de luz que el agua dibuja en el fondo, repetible. Un canal.
+    #[func]
+    fn caustic_image(size: i64) -> Option<Gd<Image>> {
+        let size = size.clamp(64, 512) as i32;
+        let d = PackedByteArray::from(caudal_nucleo::texture::caustic(size as usize));
+        let mut im = Image::create_from_data(size, size, false, Format::R8, &d)?;
+        im.generate_mipmaps();
+        Some(im)
+    }
+
     #[func]
     fn set_material(&mut self, m: Option<Gd<Material>>) {
         self.material = m;
-        let rid = self.material.as_ref().map(|m| m.get_rid()).unwrap_or(Rid::Invalid);
+        self.repaint();
+    }
+
+    /// Material para los bloques donde el agua cae. Sin él, usan el de `set_material`.
+    #[func]
+    fn set_fall_material(&mut self, m: Option<Gd<Material>>) {
+        self.other[0] = m;
+        self.repaint();
+    }
+
+    /// Material opaco para los bloques más hondos que `opaque_depth`.
+    #[func]
+    fn set_deep_material(&mut self, m: Option<Gd<Material>>) {
+        self.other[1] = m;
+        self.repaint();
+    }
+
+    fn rid_for(&self, kind: u8) -> Rid {
+        let own = if kind > 0 { self.other[kind as usize - 1].as_ref() } else { None };
+        own.or(self.material.as_ref()).map(|m| m.get_rid()).unwrap_or(Rid::Invalid)
+    }
+
+    fn repaint(&mut self) {
         let mut rs = RenderingServer::singleton();
         for p in &self.pages {
-            rs.instance_geometry_set_material_override(p.inst, rid);
+            rs.instance_geometry_set_material_override(p.inst, self.rid_for(p.kind));
         }
+    }
+
+    #[func]
+    fn set_spray_material(&mut self, m: Option<Gd<Material>>) {
+        self.spray_material = m;
+        if let Some(d) = &self.drops {
+            let rid = self.spray_material.as_ref().map(|m| m.get_rid()).unwrap_or(Rid::Invalid);
+            RenderingServer::singleton().instance_geometry_set_material_override(d.inst, rid);
+        }
+    }
+
+    #[func]
+    fn get_layers(&self) -> u32 {
+        self.layers
+    }
+
+    #[func]
+    fn set_layers(&mut self, v: u32) {
+        self.layers = v;
+        let mut rs = RenderingServer::singleton();
+        for p in &self.pages {
+            rs.instance_set_layer_mask(p.inst, v);
+        }
+    }
+
+    /// Textura RG16F del nivel del agua (R, metros) y la humedad del suelo (G, 0..1),
+    /// un punto cada dos celdas. En seco el nivel queda por debajo del suelo.
+    #[func]
+    fn level_texture(&mut self) -> Option<Gd<ImageTexture>> {
+        if self.map_tex.is_none() && self.n > 0 {
+            let m = (self.n / 2) as i32;
+            // Nivel de arranque muy por debajo de todo.
+            let d: Vec<u8> = (0..m * m).flat_map(|_| [0x00, 0xF0, 0, 0]).collect();
+            let im = Image::create_from_data(m, m, false, Format::RGH, &PackedByteArray::from(d))?;
+            self.map_tex = ImageTexture::create_from_image(&im);
+        }
+        self.map_tex.clone()
+    }
+
+    fn ground_image(&self) -> Option<Gd<Image>> {
+        let (n, m) = (self.n, self.n / 2);
+        let mut d = Vec::with_capacity(m * m * 2);
+        for j in 0..m {
+            for i in 0..m {
+                let k = j * 2 * n + i * 2;
+                let g = &self.ground;
+                d.extend_from_slice(&half(0.25 * (g[k] + g[k + 1] + g[k + n] + g[k + n + 1])).to_le_bytes());
+            }
+        }
+        Image::create_from_data(m as i32, m as i32, false, Format::RH, &PackedByteArray::from(d))
+    }
+
+    /// Altura del suelo en metros, un punto cada dos celdas (R16F). Cambia al cavar.
+    #[func]
+    fn ground_texture(&mut self) -> Option<Gd<ImageTexture>> {
+        if self.ground_tex.is_none() && self.n > 0 {
+            self.ground_tex = ImageTexture::create_from_image(&self.ground_image()?);
+        }
+        self.ground_tex.clone()
+    }
+
+    /// Parte de la pantalla (0..1, y hacia arriba) que ocupa el agua vista con esta
+    /// proyección por vista: el reflejo no se dibuja fuera de ahí. Vacío si no se ve agua.
+    #[func]
+    fn reflection_rect(&self, vp: Projection, level: f32) -> Rect2 {
+        let (mut a, mut b) = (Vector2::new(1.0, 1.0), Vector2::new(0.0, 0.0));
+        let c = vp.cols;
+        let s = TILE as f32 * self.dx * 0.5;
+        for t in &self.tiles {
+            for (dx, dz) in [(-s, -s), (s, -s), (-s, s), (s, s)] {
+                // Donde el agua está a otra altura cuenta hacia dónde rebota la mirada.
+                for y in [2.0 * level - t[2], 2.0 * level - t[3]] {
+                    let p = c[0] * (t[0] + dx) + c[1] * y + c[2] * (t[1] + dz) + c[3];
+                    // Detrás de la cámara: ese lado llega hasta el borde de la pantalla.
+                    let w = p.w.max(0.05);
+                    let q = Vector2::new((p.x / w * 0.5 + 0.5).clamp(0.0, 1.0), (p.y / w * 0.5 + 0.5).clamp(0.0, 1.0));
+                    a = Vector2::new(a.x.min(q.x), a.y.min(q.y));
+                    b = Vector2::new(b.x.max(q.x), b.y.max(q.y));
+                }
+            }
+        }
+        if b.x <= a.x || b.y <= a.y { Rect2::default() } else { Rect2::new(a, b - a) }
+    }
+
+    /// Textura RG8 con la pendiente de las ondas finas; `ripple_area()` dice dónde va.
+    #[func]
+    fn ripple_texture(&mut self) -> Option<Gd<ImageTexture>> {
+        if self.rip_tex.is_none() {
+            let w = RIPPLE_W as i32;
+            let im = Image::create_from_data(w, w, false, Format::RG8, &PackedByteArray::from(vec![128u8; RIPPLE_W * RIPPLE_W * 2]))?;
+            self.rip_tex = ImageTexture::create_from_image(&im);
+        }
+        self.rip_tex.clone()
+    }
+
+    /// Esquina x, z y lado de la ventana de ondas finas, y su fuerza (0 = agua quieta).
+    #[func]
+    fn ripple_area(&self) -> Vector4 {
+        let a = self.rip_area;
+        Vector4::new(a[0], a[1], a[2], a[3])
+    }
+
+    /// Nivel del agua que más se ve, para poner el espejo. Muy negativo = no hay.
+    #[func]
+    fn reflection_level(&self) -> f32 {
+        if self.mirror[1] > 0.0 { self.mirror[0] } else { -1.0e6 }
+    }
+
+    /// Nivel del agua en un punto, sin esperar al hilo. Muy negativo = seco. Pide `water_map`.
+    #[func]
+    fn water_height(&self, x: f32, z: f32) -> f32 {
+        let m = self.n / 2;
+        if self.map_bytes.len() != m * m * 4 || m == 0 {
+            return -1.0e6;
+        }
+        let f = |v: f32| ((v / (self.dx * 2.0)) as i64).clamp(0, m as i64 - 1) as usize;
+        let k = (f(z) * m + f(x)) * 4;
+        let b = &self.map_bytes;
+        if unhalf(u16::from_le_bytes([b[k + 2], b[k + 3]])) < 0.999 {
+            return -1.0e6;
+        }
+        unhalf(u16::from_le_bytes([b[k], b[k + 1]]))
+    }
+
+    /// Anillo en el agua: una gota, una pisada, un pez. Radio y alto en metros.
+    #[func]
+    fn add_ripple(&mut self, x: f32, z: f32, radius: f32, height: f32) {
+        self.send(Cmd::Ripple(x, z, radius, height));
     }
 
     /// Manantial infinito en coordenadas locales.
@@ -646,6 +997,28 @@ impl CaudalWater {
     #[func]
     fn reset(&mut self) {
         self.send(Cmd::Reset);
+    }
+
+    /// El agua tal como está, para guardar la partida. Espera al hilo del agua: unos ms.
+    #[func]
+    fn save_state(&mut self) -> PackedByteArray {
+        let Some(l) = self.link.clone() else { return PackedByteArray::new() };
+        self.send(Cmd::Save);
+        let mut g = l.m.lock().unwrap();
+        for _ in 0..400 {
+            if let Some(b) = g.saved.take() {
+                return PackedByteArray::from(b);
+            }
+            g = l.cv.wait_timeout(g, Duration::from_millis(5)).unwrap().0;
+        }
+        PackedByteArray::new()
+    }
+
+    /// Vuelve a un agua guardada con `save_state` en un mapa del mismo tamaño.
+    /// No toca el suelo ni los manantiales.
+    #[func]
+    fn load_state(&mut self, state: PackedByteArray) {
+        self.send(Cmd::Load(state.to_vec()));
     }
 
     #[func]
@@ -724,6 +1097,13 @@ impl CaudalWater {
         for p in self.pages.drain(..) {
             rs.free_rid(p.inst);
         }
+        if let Some(d) = self.drops.take() {
+            rs.free_rid(d.inst);
+            rs.free_rid(d.multi);
+        }
+        self.map_tex = None;
+        self.ground_tex = None;
+        self.rip_tex = None;
     }
 
     fn tick(&mut self, dt: f32) {
@@ -762,6 +1142,13 @@ impl CaudalWater {
             g.speed = self.speed.clamp(0.0, 8.0);
             g.paused = self.paused || self.manual;
             g.mesh_hz = self.mesh_hz.clamp(5.0, 120.0);
+            g.want = Want {
+                map: self.water_map,
+                ripples: self.ripples,
+                opaque: if self.other[1].is_some() { self.opaque_depth.max(0.0) } else { 0.0 },
+                spray: if self.spray_material.is_some() { self.spray.clamp(0.0, 2.0) } else { 0.0 },
+            };
+            g.fwd = [-self.last_dir.x, -self.last_dir.y, -self.last_dir.z];
             if let Some(v) = view {
                 g.view = v;
                 g.view_rev = g.view_rev.wrapping_add(1);
@@ -790,6 +1177,7 @@ impl CaudalWater {
         if let Some(f) = got {
             let t = Instant::now();
             self.upload(&f);
+            self.upload_extra(&f);
             self.upload_ms += 0.1 * (t.elapsed().as_secs_f32() * 1000.0 - self.upload_ms);
             self.uploads += 1;
             self.age = 0.0;
@@ -798,7 +1186,7 @@ impl CaudalWater {
                 g.spare.push(f);
             }
         }
-        if let Some(m) = &self.material {
+        for m in [&self.material, &self.spray_material, &self.other[0], &self.other[1]].into_iter().flatten() {
             RenderingServer::singleton().material_set_param(m.get_rid(), "age", &self.age.to_variant());
         }
     }
@@ -821,6 +1209,7 @@ impl CaudalWater {
                 area[2] = area[2].max((ti + 1) as f32 * ts);
                 area[3] = area[3].max((tj + 1) as f32 * ts);
             }
+            self.ground_dirty = true;
             if let Some(t) = &mut self.terrain {
                 t.bind_mut().patch(&news.patches);
             }
@@ -875,10 +1264,73 @@ impl CaudalWater {
         rs.instance_set_custom_aabb(inst, Aabb::new(Vector3::new(0.0, -500.0, 0.0), Vector3::new(s, 1000.0, s)));
         rs.instance_geometry_set_cast_shadows_setting(inst, godot::classes::rendering_server::ShadowCastingSetting::OFF);
         rs.instance_set_transform(inst, self.base().get_global_transform());
+        rs.instance_set_layer_mask(inst, self.layers);
         if let Some(m) = &self.material {
             rs.instance_geometry_set_material_override(inst, m.get_rid());
         }
-        PageGpu { inst, mesh, idx: [0; RING] }
+        PageGpu { inst, mesh, idx: [0; RING], kind: 0 }
+    }
+
+    fn upload_extra(&mut self, f: &Frame) {
+        let x = &f.extra;
+        self.rip_area = x.ripple_area;
+        self.mirror = x.mirror;
+        self.tiles.clear();
+        self.tiles.extend_from_slice(&x.tiles);
+        let m = (self.n / 2) as i32;
+        if !x.map.is_empty() {
+            self.map_bytes.clear();
+            self.map_bytes.extend_from_slice(&x.map);
+            if let Some(t) = &mut self.terrain {
+                t.bind_mut().set_damp(&x.damp);
+            }
+            if let (Some(mut t), Some(im)) = (self.level_texture(), Image::create_from_data(m, m, false, Format::RGH, &PackedByteArray::from(x.map.as_slice()))) {
+                t.update(&im);
+            }
+        }
+        if !x.ripple.is_empty() {
+            let w = RIPPLE_W as i32;
+            if let (Some(mut t), Some(im)) = (self.ripple_texture(), Image::create_from_data(w, w, false, Format::RG8, &PackedByteArray::from(x.ripple.as_slice()))) {
+                t.update(&im);
+            }
+        }
+        if self.ground_dirty && self.ground_tex.is_some() && self.uploads % 8 == 0 {
+            self.ground_dirty = false;
+            if let (Some(t), Some(im)) = (self.ground_tex.clone().as_mut(), self.ground_image()) {
+                t.update(&im);
+            }
+        }
+        let live = x.drops.len() / FLOATS;
+        if live == 0 && self.drops.is_none() {
+            return;
+        }
+        let mut rs = RenderingServer::singleton();
+        if self.drops.is_none() {
+            let mut quad = QuadMesh::new_gd();
+            quad.set_size(Vector2::ONE);
+            let multi = rs.multimesh_create();
+            rs.multimesh_set_mesh(multi, quad.get_rid());
+            rs.multimesh_allocate_data(multi, MAX_DROPS as i32, MultimeshTransformFormat::TRANSFORM_3D);
+            let world = self.base().get_world_3d();
+            let inst = rs.instance_create2(multi, world.map(|w| w.get_scenario()).unwrap_or(Rid::Invalid));
+            let s = self.n as f32 * self.dx;
+            rs.instance_set_custom_aabb(inst, Aabb::new(Vector3::new(0.0, -200.0, 0.0), Vector3::new(s, 700.0, s)));
+            rs.instance_set_transform(inst, self.base().get_global_transform());
+            rs.instance_set_layer_mask(inst, self.spray_layers);
+            if let Some(m) = &self.spray_material {
+                rs.instance_geometry_set_material_override(inst, m.get_rid());
+            }
+            self.drops = Some(Drops { inst, multi, _quad: quad });
+        }
+        let d = self.drops.as_ref().unwrap();
+        rs.instance_set_visible(d.inst, live > 0);
+        if live > 0 {
+            let mut b = PackedFloat32Array::new();
+            b.resize(MAX_DROPS * FLOATS);
+            b.as_mut_slice()[..x.drops.len()].copy_from_slice(&x.drops);
+            rs.multimesh_set_buffer(d.multi, &b);
+            rs.multimesh_set_visible_instances(d.multi, live as i32);
+        }
     }
 
     fn upload(&mut self, f: &Frame) {
@@ -889,6 +1341,7 @@ impl CaudalWater {
         self.ring = (self.ring + 1) % RING;
         let r = self.ring;
         let mut rs = RenderingServer::singleton();
+        let rids = [self.rid_for(0), self.rid_for(1), self.rid_for(2)];
         for (k, g) in self.pages.iter_mut().enumerate() {
             let on = k < f.used && !f.pages[k].idx.is_empty();
             rs.instance_set_visible(g.inst, on);
@@ -896,6 +1349,10 @@ impl CaudalWater {
                 continue;
             }
             let p: &Page = &f.pages[k];
+            if g.kind != p.kind {
+                g.kind = p.kind;
+                rs.instance_geometry_set_material_override(g.inst, rids[p.kind as usize]);
+            }
             debug_assert_eq!(p.attr.len() / ATTR_STRIDE, p.pos.len() / 3);
             let rid = g.mesh[r].get_rid();
             rs.mesh_surface_update_vertex_region(rid, 0, 0, &bytes(&p.pos));

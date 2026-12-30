@@ -2,11 +2,16 @@
 
 Agua en tiempo real para Godot 4.8: ríos, lagos, cascadas y mar con una sola simulación.
 
-[![Video de Caudal: tocá para verlo completo](medios/caudal.webp)](docs/VIDEO.md)
+[![Caudal 1.1: tocá para ver los videos](medios/caudal.webp)](docs/VIDEO.md)
 
-**[Ver el video completo](docs/VIDEO.md)** o [descargarlo en MP4](medios/caudal.mp4?raw=true) (2:17, sin
-audio): el valle se llena desde seco, la cascada de varios ángulos, el mar, un barco,
-bombas y un río desviado.
+**[Ver los videos](docs/VIDEO.md)**, sin audio: la 1.0 contra la 1.1 en la misma toma, y el
+recorrido completo de la 1.0, desde el valle seco hasta un río desviado.
+
+**Novedades de la 1.1:** reflejos de la escena de verdad, el fondo se ve a través del agua
+con refracción y luz ondulante, orilla mojada, camino del sol, espuma que se deshace y
+salpicaduras que se rompen en gotas. Son diez capas que se prenden y apagan por separado, y
+en el emulador gasta menos placa que la 1.0 en casi todas las vistas. Cómo se usa:
+[docs/VISTA.md](docs/VISTA.md). De dónde salen las ideas: [docs/COMPARACION.md](docs/COMPARACION.md).
 
 El agua corre por el terreno, rodea piedras, se desvía si cavás, erosiona, reacciona a
 bombas y lleva barcos. La cascada no es una textura ni partículas: es la misma agua y la
@@ -14,23 +19,25 @@ misma malla que el río.
 
 | | |
 |---|---|
-| ![Cascada de frente](medios/cascada_frente.jpg) | ![Cascada de costado](medios/cascada_costado.jpg) |
-| ![Olas en la playa](medios/mar.jpg) | ![Barco con estela](medios/barco.jpg) |
-| ![Bomba en la laguna](medios/bomba.jpg) | ![Río desviado](medios/rio_desviado.jpg) |
+| ![Laguna con reflejos](medios/laguna.jpg) | ![Cascada](medios/cascada.jpg) |
+| ![Mar con el valle reflejado](medios/mar.jpg) | ![Barco con estela y reflejo](medios/barco.jpg) |
+| ![Bomba en la laguna](medios/bomba.jpg) | ![Río](medios/rio.jpg) |
 
 La simulación (aguas someras) y la malla están en Rust y corren en un hilo aparte. Solo
-se calcula lo que se mueve. En Godot son tres nodos:
+se calcula lo que se mueve. En Godot son cinco nodos:
 
 - **`CaudalWater`**: el agua, y todo lo que flota, cae o explota en ella.
+- **`CaudalVista`** (opcional): reflejos, fondo, luz, espuma y gotas, en capas separadas.
+- **`CaudalLienzo`** (opcional): dibuja el 3D a otra resolución sin la pasada extra de Godot.
 - **`CaudalTerrain`** (opcional): terreno que se redibuja cuando el agua o el pincel lo cambian.
 - **`CaudalSonido`** (opcional): sonido que sigue a la cascada, la corriente, el mar y los barcos. Los archivos de audio los ponés vos.
 
 ## Estado
 
-Versión 1.0, para Android (arm64), Windows y Linux (x86_64), con el renderer Compatibility.
+Versión 1.1, para Android (arm64), Windows y Linux (x86_64), con el renderer Compatibility.
 
 - **Medido en un celular real:** solo la primera versión, con río y lago. Dio 59,2 FPS de promedio en un Moto G60s, con el 1 % más lento en 38.
-- **Sin medir:** los FPS de la 1.0 completa en un celular real, y nada en un Windows real. Se probó en Linux, en Wine y en un emulador de Android sin placa gráfica.
+- **Sin medir:** los FPS de la 1.1 en un celular real, y nada en un Windows real. Se probó en Linux, en Wine y en un emulador de Android que estima la placa.
 
 Los números y los límites conocidos están en [docs/PRUEBAS.md](docs/PRUEBAS.md).
 

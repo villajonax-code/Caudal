@@ -98,7 +98,7 @@ static func arbol(pino: bool, nivel: int) -> ArrayMesh:
 			var q := b + k * 2
 			ix.append_array([q, q + 1, q + 2, q + 2, q + 1, q + 3])
 	if pino:
-		tronco.call(1.6, 0.22, 3 if lejos else 5)
+		tronco.call(1.6, 0.33 if lejos else 0.22, 3 if lejos else 5) # de lejos, más grueso: así no se pierde en el reflejo
 		var pisos := 3 if lejos else (4 if nivel == 1 else 5)
 		var lados := 5 if lejos else (6 if nivel == 1 else 9)
 		for p in pisos:
@@ -119,7 +119,7 @@ static func arbol(pino: bool, nivel: int) -> ArrayMesh:
 			for k in lados:
 				ix.append_array([b, b + 1 + k, b + 2 + k])
 		return _hacer(v, n, c, ix)
-	tronco.call(2.6, 0.26, 3 if lejos else 6)
+	tronco.call(2.6, 0.42 if lejos else 0.26, 3 if lejos else 6)
 	var ico := _ico(0 if lejos else 2 - nivel)
 	var ruido := FastNoiseLite.new()
 	ruido.seed = 5
@@ -248,7 +248,7 @@ static func barco(mat: Material) -> MeshInstance3D:
 	n.mesh = _malla_barco
 	n.material_override = mat
 	n.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	n.set_instance_shader_parameter("sola", 1.0)
+	n.set_instance_shader_parameter("sola", 2.0)
 	return n
 
 static func bomba() -> ArrayMesh:

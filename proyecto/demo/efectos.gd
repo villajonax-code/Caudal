@@ -7,8 +7,11 @@ extends Node3D
 const PIEZAS := 48
 
 var trama: Texture2D
+var mat_agua: ShaderMaterial
 var _lote: Array[Dictionary] = []
-var _columnas: Array[Dictionary] = []
+var _chorros: Array[Dictionary] = []
+## Con la capa de gotas prendida, las gotas las calcula la simulación.
+var gotas_propias := false
 var _fogon: Array[Dictionary] = []
 var _troncos: Array[Dictionary] = []
 var _bombas := {}
@@ -31,22 +34,29 @@ func _ready() -> void:
 		var m := ShaderMaterial.new()
 		m.shader = preload("res://demo/trozo.gdshader")
 		m.set_shader_parameter("trama", trama)
+		m.render_priority = 1
 		n.material_override = m
 		n.visible = false
 		add_child(n)
 		_lote.append({"n": n, "m": m, "t": 99.0, "dura": 1.0})
-	for i in 4:
-		var n := MeshInstance3D.new()
-		n.mesh = _tubo(20, 14)
-		n.custom_aabb = AABB(Vector3(-3, 0, -3), Vector3(6, 4, 6))
+	for i in 12:
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.use_custom_data = true
+		mm.mesh = q
+		mm.instance_count = PIEZAS
+		var n := MultiMeshInstance3D.new()
+		n.multimesh = mm
+		n.custom_aabb = AABB(Vector3(-14, -4, -14), Vector3(28, 30, 28))
 		n.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		var m := ShaderMaterial.new()
-		m.shader = preload("res://demo/columna.gdshader")
+		m.shader = preload("res://addons/caudal/shaders/chorro.gdshader")
 		m.set_shader_parameter("trama", trama)
+		m.render_priority = 1
 		n.material_override = m
 		n.visible = false
 		add_child(n)
-		_columnas.append({"n": n, "m": m, "t": 99.0, "dura": 1.0})
+		_chorros.append({"n": n, "m": m, "t": 99.0, "dura": 1.0})
 	var e := SphereMesh.new()
 	e.radial_segments = 14
 	e.rings = 8
@@ -63,29 +73,7 @@ func _ready() -> void:
 		add_child(n)
 		_fogon.append({"n": n, "m": m, "t": 99.0, "r": 1.0})
 	_malla_bomba = CaudalModelos.bomba()
-	_mat_bomba = ShaderMaterial.new()
-	_mat_bomba.shader = preload("res://demo/objeto.gdshader")
-
-static func _tubo(lados: int, filas: int) -> ArrayMesh:
-	var v := PackedVector3Array()
-	var uv := PackedVector2Array()
-	var ix := PackedInt32Array()
-	for f in filas + 1:
-		for l in lados + 1:
-			v.append(Vector3(cos(TAU * l / lados), float(f) / filas, sin(TAU * l / lados)))
-			uv.append(Vector2(float(l) / lados, float(f) / filas))
-	for f in filas:
-		for l in lados:
-			var a := f * (lados + 1) + l
-			ix.append_array([a, a + 1, a + lados + 1, a + 1, a + lados + 2, a + lados + 1])
-	var a := []
-	a.resize(Mesh.ARRAY_MAX)
-	a[Mesh.ARRAY_VERTEX] = v
-	a[Mesh.ARRAY_TEX_UV] = uv
-	a[Mesh.ARRAY_INDEX] = ix
-	var m := ArrayMesh.new()
-	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
-	return m
+	_mat_bomba = mat_agua
 
 func _libre(l: Array[Dictionary]) -> Dictionary:
 	var mejor := l[0]
@@ -93,6 +81,29 @@ func _libre(l: Array[Dictionary]) -> Dictionary:
 		if d.t - d.get("dura", 0.0) > mejor.t - mejor.get("dura", 0.0):
 			mejor = d
 	return mejor
+
+## Lenguas de agua que salen de un aro. sube y abre en m/s; tam en m; parejas = repartidas
+## en ronda, como la lámina de una corona, y no al azar.
+func _chorro(p: Vector3, cuantas: int, radio: float, sube: float, abre: float, tam: float, parejas: bool) -> void:
+	var c := _libre(_chorros)
+	var mm: MultiMesh = c.n.multimesh
+	cuantas = mini(cuantas, PIEZAS)
+	mm.visible_instance_count = cuantas
+	var giro := randf() * TAU
+	for i in cuantas:
+		var a := giro + TAU * (i + randf() * 0.7) / cuantas if parejas else randf() * TAU
+		var r := randf_range(0.85, 1.1) if parejas else sqrt(randf())
+		var d := Vector3(cos(a), 0.0, sin(a))
+		var y := sube * (randf_range(0.72, 1.05) if parejas else randf_range(0.30, 1.05) * (1.15 - 0.35 * r))
+		var v := d * abre * r * randf_range(0.75, 1.25) + Vector3.UP * y
+		mm.set_instance_transform(i, Transform3D(Basis.IDENTITY, d * radio * r))
+		mm.set_instance_custom_data(i, Color(v.x, v.y, v.z, tam * randf_range(0.65, 1.3)))
+	c.t = 0.0
+	c.dura = sube * 0.205 + 0.35
+	c.n.position = p
+	c.n.visible = true
+	c.m.set_shader_parameter("dura", c.dura)
+	c.m.set_shader_parameter("t", 0.0)
 
 ## tipo: 0 gotas, 1 tierra, 2 humo
 func _estallar(p: Vector3, tipo: int, cuantas: int, fuerza: float, tam: float, alto: float, dura: float, color: Color) -> void:
@@ -118,15 +129,13 @@ func _estallar(p: Vector3, tipo: int, cuantas: int, fuerza: float, tam: float, a
 
 func explosion(p: Vector3, t: float, hondo: float) -> void:
 	if hondo > 0.0:
-		var c := _libre(_columnas)
 		var k := clampf(hondo * 0.5, 0.35, 1.25)
-		c.t = 0.0
-		c.dura = 1.35 + 0.35 * t
-		c.n.position = p - Vector3.UP * 0.3
-		c.n.scale = Vector3(2.0 * t, 8.5 * t * k, 2.0 * t)
-		c.n.rotation.y = randf() * TAU
-		c.n.visible = true
-		_estallar(p, 0, 48, 8.5 * sqrt(t), 0.34 * t, 1.75 * sqrt(k), 1.9, Color(0.72, 0.97, 0.96))
+		var z := sqrt(t * k)
+		_chorro(p, 48, 0.8 * t, 13.0 * z, 1.3 * sqrt(t), 1.55 * t, false)
+		_chorro(p, 48, 1.1 * t, 10.0 * z, 2.4 * sqrt(t), 1.25 * t, false)
+		_chorro(p, 48, 1.7 * t, 7.2 * z, 3.8 * sqrt(t), 1.15 * t, true)
+		if not vista_gotas():
+			_estallar(p, 0, 48, 8.5 * sqrt(t), 0.34 * t, 1.75 * sqrt(k), 1.9, Color(0.72, 0.97, 0.96))
 		_estallar(p, 2, 14, 2.6 * t, 2.3 * t, 0.8, 1.5, Color(0.86, 0.98, 0.98, 0.5))
 	if hondo < 1.3:
 		var f := _libre(_fogon)
@@ -139,6 +148,10 @@ func explosion(p: Vector3, t: float, hondo: float) -> void:
 
 func salpicadura(p: Vector3, t: float) -> void:
 	var k := clampf(t, 0.15, 3.0)
+	if vista_gotas():
+		if k > 0.35:
+			_chorro(p, int(12 + 10 * k), 0.4 + 0.45 * k, 2.2 + 1.9 * k, 0.9 + 0.8 * k, 0.45 + 0.42 * k, true)
+		return
 	_estallar(p, 0, int(10 + 16 * k), 2.4 + 1.9 * k, 0.11 + 0.09 * k, 1.4, 1.1, Color(0.74, 0.97, 0.96))
 
 func polvo(p: Vector3, t: float) -> void:
@@ -174,6 +187,7 @@ func bombas(lista: Array, _dt: float) -> void:
 			n.material_override = _mat_bomba
 			n.set_instance_shader_parameter("sola", 1.0)
 			n.scale = Vector3.ONE * (0.36 * sqrt(b[2]))
+			n.layers |= CaudalVista.CAPA_ESPEJO
 			add_child(n)
 			_bombas[b[0]] = n
 		var m: Node3D = _bombas[b[0]]
@@ -184,16 +198,35 @@ func bombas(lista: Array, _dt: float) -> void:
 			_bombas[id].queue_free()
 			_bombas.erase(id)
 
+## Centro y radio de las bombas en vuelo, para que su reflejo caiga donde va.
+func sueltas() -> Array[Vector4]:
+	var l: Array[Vector4] = []
+	for n in _bombas.values():
+		l.append(Vector4(n.position.x, n.position.y, n.position.z, n.scale.x * 1.2))
+	return l
+
+func vista_gotas() -> bool:
+	return not gotas_propias
+
+func activo() -> bool:
+	if not _bombas.is_empty() or not _troncos.is_empty():
+		return true
+	for l in [_lote, _chorros, _fogon]:
+		for d in l:
+			if d.n.visible:
+				return true
+	return false
+
 func _process(dt: float) -> void:
 	for d in _lote:
 		if d.t < d.dura:
 			d.t += dt
 			d.m.set_shader_parameter("t", d.t)
 			d.n.visible = d.t < d.dura
-	for d in _columnas:
+	for d in _chorros:
 		if d.t < d.dura:
 			d.t += dt
-			d.m.set_shader_parameter("t", clampf(d.t / d.dura, 0.0, 1.0))
+			d.m.set_shader_parameter("t", d.t)
 			d.n.visible = d.t < d.dura
 	for d in _fogon:
 		if d.t < 0.28:

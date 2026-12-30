@@ -99,6 +99,22 @@ func _ready() -> void:
 			dedo(0, p, false)
 	await cuadros(40)
 	ver("vaciar deja todo seco", v.agua.stats().springs == 0 and v.agua.stats().volume < 5.0)
+	boton("capas")
+	await cuadros(2)
+	toque(v.ui._rect_capa(0).get_center())
+	ver("la primera capa se apaga", not v.vista.capas.reflejos)
+	toque(v.ui._rect_capa(0).get_center())
+	ver("y se vuelve a prender", v.vista.capas.reflejos)
+	boton("capas")
+	var antes := [Vector2(v.foco.x, v.foco.z), v.lejos, v.lienzo.escala, v.vista.capas.reflejos, v.agua.flow]
+	boton("medir")
+	ver("Medir FPS arranca", v.ui._medir_hasta > 0.0)
+	while v.ui._medir_hasta > 0.0 or not v.ui._antes_cam.is_empty():
+		await get_tree().process_frame
+	ver("mide los cinco tramos", v.ui._tramos.size() == 5 and v.ui._informe.contains("sin reflejos"))
+	await cuadros(10)
+	# La altura del foco va sola detrás del suelo: no se compara.
+	ver("al terminar deja todo como estaba", antes == [Vector2(v.foco.x, v.foco.z), v.lejos, v.lienzo.escala, v.vista.capas.reflejos, v.agua.flow] and v.agua.stats().volume < 5.0)
 	print("RESULTADO ", "BIEN" if mal == 0 else "MAL %d" % mal)
 	get_tree().quit()
 func ver(que: String, ok: bool) -> void:

@@ -30,6 +30,10 @@ var _ayuda := 12.0
 var _aviso := ""
 var _aviso_t := 0.0
 var _cajas := {}
+## La columna derecha muestra las capas del agua en lugar de los controles.
+var ver_capas := false
+const NOMBRES := {"reflejos": "Reflejos", "fondo": "Color del fondo", "refraccion": "Refracción", "causticas": "Luz en el fondo",
+	"rayos": "Rayos de sol", "ondas": "Ondas finas", "borde": "Orilla mojada", "brillo": "Brillo del sol", "espuma": "Espuma", "gotas": "Gotas y bruma"}
 
 var sliders := [
 	{"id": "caudal", "txt": "Caudal", "v": 0.4, "fmt": func(v): return "%d m³/s" % roundi(v * 60.0)},
@@ -52,7 +56,8 @@ var botones := [
 	{"id": "suelo", "txt": "Rehacer suelo"},
 	{"id": "tiempo", "txt": "Tiempo ×1"},
 	{"id": "medir", "txt": "Medir FPS"},
-	{"id": "res", "txt": "Resolución: auto"},
+	{"id": "res", "txt": "3D: auto"},
+	{"id": "capas", "txt": "Capas"},
 	{"id": "panel", "txt": "Ocultar"},
 ]
 
@@ -61,7 +66,6 @@ func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	if OS.has_feature("mobile"):
 		_escala = 0.8
-		get_viewport().scaling_3d_scale = _escala
 
 func listo() -> void:
 	_cargando = false
@@ -77,11 +81,11 @@ func aplicar(s: Dictionary) -> void:
 		"corriente": a.current = v
 		"olas":
 			m.set_shader_parameter("olas", v * 1.6)
-			escena.mat_mar.set_shader_parameter("olas", v * 1.6)
+			escena.vista.ajustar("olas", v * 1.6)
 			a.sea_waves = v * 2.1
 		"espuma":
 			m.set_shader_parameter("espuma", v * 2.0)
-			escena.mat_mar.set_shader_parameter("espuma", v * 2.0)
+			escena.vista.ajustar("espuma", v * 2.0)
 		"erosion": a.erosion = 0.0 if v < 0.02 else v * 1.4
 		"tamano": escena.tamano = 0.4 + v * 1.5
 		"volumen": escena.sonido.volumen = 0.0 if v < 0.02 else v
@@ -93,7 +97,7 @@ func aplicar(s: Dictionary) -> void:
 			for i in 3:
 				var c: Color = verde[i].lerp(turq[i], v * 2.0) if v < 0.5 else turq[i].lerp(azul[i], v * 2.0 - 1.0)
 				m.set_shader_parameter(n[i], c)
-				escena.mat_mar.set_shader_parameter(n[i], c)
+				escena.vista.ajustar(n[i], c)
 
 func poner(id: String, v: float) -> void:
 	for s in sliders:
@@ -111,6 +115,10 @@ func _rect_slider(i: int) -> Rect2:
 	var w := 300.0
 	var alto := minf(60.0, (size.y - 100.0) / sliders.size())
 	return Rect2(size.x - w - _margen(), 14.0 + i * alto, w, alto - 5.0)
+
+func _rect_capa(i: int) -> Rect2:
+	var alto := minf(48.0, (size.y - 100.0) / NOMBRES.size())
+	return Rect2(size.x - 240.0 - _margen(), 14.0 + i * alto, 240.0, alto - 5.0)
 
 func _rect_uso(i: int) -> Rect2:
 	return Rect2(_margen() + (i % 2) * 134.0, 122.0 + (i / 2) * 52.0, 128.0, 46.0)
@@ -148,7 +156,14 @@ func tomar(id: int, p: Vector2) -> bool:
 		_dueno[id] = {"tipo": "nada"}
 		return true
 	if abierto:
-		for i in sliders.size():
+		for i in NOMBRES.size() if ver_capas else 0:
+			if _rect_capa(i).grow(2.0).has_point(p):
+				_dueno[id] = {"tipo": "nada"}
+				var c: String = NOMBRES.keys()[i]
+				escena.vista.capa(c, not escena.vista.capas[c])
+				queue_redraw()
+				return true
+		for i in 0 if ver_capas else sliders.size():
 			if _rect_slider(i).grow(5.0).has_point(p):
 				_dueno[id] = {"tipo": "slider", "i": i}
 				_deslizar(i, p)
@@ -220,11 +235,14 @@ func _pulsar(b: Dictionary) -> void:
 				_escala = 0.5
 			else:
 				_auto = true
-			get_viewport().scaling_3d_scale = _escala
-			b.txt = "Resolución: auto" if _auto else "Resolución: %d %%" % roundi(_escala * 100)
+			escena.lienzo.escala = _escala
+			b.txt = "3D: auto" if _auto else "3D: %d %%" % roundi(_escala * 100)
+		"capas":
+			ver_capas = not ver_capas
+			b.txt = "Controles" if ver_capas else "Capas"
 		"panel":
 			abierto = not abierto
-			b.txt = "Ocultar" if abierto else "Controles"
+			b.txt = "Ocultar" if abierto else "Mostrar"
 
 # --- Medición ---------------------------------------------------------------
 
@@ -245,40 +263,63 @@ func medir(seg: float) -> void:
 
 func _empezar(seg: float) -> void:
 	_cero()
-	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
+	RenderingServer.viewport_set_measure_render_time(escena.lienzo.vista3d.get_viewport_rid(), true)
 	_medir_hasta = Time.get_ticks_msec() / 1000.0 + seg
 
-## Prueba completa: recorre el valle, tira bombas y mide cada tramo por separado.
+## Prueba completa: el valle ya lleno, siempre el mismo, con la resolución fija. Mide cada
+## tramo por separado y al final devuelve el valle como estaba.
 func prueba() -> void:
 	if _medir_hasta > 0.0:
 		return
-	_antes_cam = [escena.foco, escena.giro, escena.alza, escena.lejos]
+	_antes_cam = [escena.foco, escena.giro, escena.alza, escena.lejos, escena.agua.save_state(), _auto, _escala, escena.vista.capas.reflejos, escena.agua.flow]
+	escena.agua.load_state(FileAccess.get_file_as_bytes("res://demo/lleno.agua").decompress(16000000, FileAccess.COMPRESSION_ZSTD))
+	escena.agua.flow = 24.0
+	_auto = false
+	_escala = 0.8 if OS.has_feature("mobile") else _escala
+	escena.lienzo.escala = _escala
 	_tramos = []
+	var ras := [Vector3(74, 28.9, 80), Vector3(106, 28.6, 73)]
 	_guion = [
-		["Como está", 8.0, null],
-		["Cascada de cerca", 8.0, [Vector3(139, 0, 122), 0.75, 0.35, 24.0]],
-		["Valle entero", 8.0, [Vector3(128, 0, 124), 0.75, 0.62, 215.0]],
-		["Bombas", 8.0, [Vector3(84, 0, 78), 0.9, 0.42, 34.0]]]
+		["Cascada de cerca", 7.0, [Vector3(139, 0, 122), 0.75, 0.35, 24.0]],
+		["Valle entero", 7.0, [Vector3(128, 0, 124), 0.75, 0.62, 215.0]],
+		["Al ras del agua", 7.0, ras, true],
+		["Al ras, sin reflejos", 7.0, ras, false],
+		["Bombas", 7.0, [Vector3(84, 0, 78), 0.9, 0.42, 34.0]]]
 	_seguir()
 
 func _seguir() -> void:
 	if _guion.is_empty():
+		escena.toma_ojo = Vector3.INF
 		escena.foco = _antes_cam[0]
 		escena.giro = _antes_cam[1]
 		escena.alza = _antes_cam[2]
 		escena.lejos = _antes_cam[3]
+		escena.agua.load_state(_antes_cam[4])
+		escena.agua.flow = _antes_cam[8]
+		var medida := _escala
+		_auto = _antes_cam[5]
+		escena.vista.capa("reflejos", _antes_cam[7])
 		_mostrar()
+		_escala = _antes_cam[6] if medida != _antes_cam[6] else medida
+		escena.lienzo.escala = _escala
+		_antes_cam = []
 		return
 	var g: Array = _guion.pop_front()
 	_paso_txt = g[0]
-	if g[2] != null:
+	if g.size() > 3:
+		escena.toma_ojo = g[2][0]
+		escena.toma_mira = g[2][1]
+		escena.vista.capa("reflejos", g[3])
+	else:
+		escena.vista.capa("reflejos", _antes_cam[7])
+		escena.toma_ojo = Vector3.INF
 		escena.foco = g[2][0]
 		escena.giro = g[2][1]
 		escena.alza = g[2][2]
 		escena.lejos = g[2][3]
 	_empezar(g[1])
 	if g[0] == "Bombas":
-		for i in 7:
+		for i in 6:
 			get_tree().create_timer(0.4 + i * 1.0).timeout.connect(func():
 				var p := Vector3(84 + 9.0 * cos(i * 2.1), 0, 78 + 9.0 * sin(i * 2.1))
 				p.y = escena.agua.ground_height(p.x, p.z)
@@ -303,7 +344,7 @@ func _process(_dt: float) -> void:
 			_suma[k] += s[k]
 		_suma.dib += RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_DRAW_CALLS_IN_FRAME)
 		_suma.prim += RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_PRIMITIVES_IN_FRAME)
-		var vp := get_viewport().get_viewport_rid()
+		var vp: RID = escena.lienzo.vista3d.get_viewport_rid()
 		_suma.cpu += RenderingServer.viewport_get_measured_render_time_cpu(vp) + RenderingServer.get_frame_setup_time_cpu()
 		_suma.gpu += RenderingServer.viewport_get_measured_render_time_gpu(vp)
 		_suma.n += 1
@@ -336,7 +377,7 @@ func _ajustar() -> void:
 	if not is_equal_approx(n, _escala):
 		_escala = n
 		_lento = 0.0
-		get_viewport().scaling_3d_scale = n
+		escena.lienzo.escala = n
 
 func _cerrar_medicion() -> void:
 	var t := _medicion.duplicate()
@@ -353,13 +394,12 @@ func _cerrar_medicion() -> void:
 		if k != "n":
 			d[k] = _suma[k] / _suma.n
 	_tramos.append(d)
-	if _guion.is_empty() and _antes_cam.is_empty():
+	if _antes_cam.is_empty():
 		_mostrar()
 	else:
 		_seguir()
 
 func _mostrar() -> void:
-	_antes_cam = []
 	var a: CaudalWater = escena.agua
 	var win := DisplayServer.window_get_size()
 	var l := ["CAUDAL %s" % ProjectSettings.get_setting("application/config/version"), "%s · %s · %s" % [OS.get_model_name(), OS.get_name(), RenderingServer.get_video_adapter_name()],
@@ -426,7 +466,16 @@ func _draw() -> void:
 		draw_circle(c, 76.0, TINTA, true, -1.0, true)
 		draw_arc(c, 76.0, 0.0, TAU, 48, Color(1, 1, 1, 0.25), 2.0, true)
 		draw_circle(c + Vector2(escena.mando.x, -escena.mando.y) * 46.0, 30.0, TURQ if escena.mando != Vector2.ZERO else Color(1, 0.97, 0.92, 0.8), true, -1.0, true)
-	if abierto:
+	if abierto and ver_capas:
+		for i in NOMBRES.size():
+			var r := _rect_capa(i)
+			var si: bool = escena.vista.capas[NOMBRES.keys()[i]]
+			_caja(r, TINTA)
+			_texto(r.position + Vector2(16, r.size.y * 0.5 + 6.0), NOMBRES.values()[i], 16, CLARO if si else Color(1, 1, 1, 0.55))
+			var k := Rect2(r.end.x - 62.0, r.position.y + r.size.y * 0.5 - 11.0, 46.0, 22.0)
+			_caja(k, Color(0.2, 0.62, 0.66) if si else Color(1, 1, 1, 0.22), 11)
+			draw_circle(Vector2(k.end.x - 11.0 if si else k.position.x + 11.0, k.get_center().y), 8.0, CLARO, true, -1.0, true)
+	elif abierto:
 		for i in sliders.size():
 			var r := _rect_slider(i)
 			var d: Dictionary = sliders[i]

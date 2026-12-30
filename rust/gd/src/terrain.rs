@@ -10,6 +10,9 @@ use godot::prelude::*;
 
 /// Celdas por lado de bloque.
 const C: usize = 64;
+/// Copia gruesa para el reflejo: celdas por lado y por paso.
+const PC: usize = 128;
+const PS: usize = 4;
 
 struct Chunk {
     inst: Rid,
@@ -17,6 +20,14 @@ struct Chunk {
     lod: u8,
     /// Detalle propio y de los cuatro vecinos con el que se armó.
     built: [u8; 5],
+    dirty: bool,
+    /// 0 = completo, 1 = seco, 2 = lejos.
+    look: u8,
+}
+
+struct Proxy {
+    inst: Rid,
+    mesh: Gd<ArrayMesh>,
     dirty: bool,
 }
 
@@ -27,6 +38,10 @@ pub struct CaudalTerrain {
     /// Escala las distancias de detalle.
     #[export]
     detail: f32,
+    /// Capas de visibilidad de una copia gruesa del suelo, solo para el reflejo. 0 = no hay.
+    #[export]
+    mirror_layers: u32,
+    proxies: Vec<Proxy>,
     n: usize,
     dx: f32,
     sun: Vector3,
@@ -37,14 +52,20 @@ pub struct CaudalTerrain {
     col: Vec<[u8; 4]>,
     chunks: Vec<Chunk>,
     material: Option<Gd<Material>>,
+    dry: Option<Gd<Material>>,
+    far: Option<Gd<Material>>,
+    /// A partir de esta distancia un bloque seco usa el material de lejos.
+    #[export]
+    far_distance: f32,
+    damp: Vec<bool>,
 }
 
 #[godot_api]
 impl INode3D for CaudalTerrain {
     fn init(base: Base<Node3D>) -> Self {
         CaudalTerrain {
-            base, detail: 1.0, n: 0, dx: 1.0, sun: Vector3::new(-0.62, 0.55, 0.56).normalized(),
-            ground: Vec::new(), ground0: Vec::new(), col0: Vec::new(), col: Vec::new(), chunks: Vec::new(), material: None,
+            base, detail: 1.0, mirror_layers: 0, proxies: Vec::new(), n: 0, dx: 1.0, sun: Vector3::new(-0.62, 0.55, 0.56).normalized(),
+            ground: Vec::new(), ground0: Vec::new(), col0: Vec::new(), col: Vec::new(), chunks: Vec::new(), material: None, dry: None, far: None, far_distance: 135.0, damp: Vec::new(),
         }
     }
     fn process(&mut self, _dt: f64) {
@@ -110,7 +131,7 @@ impl CaudalTerrain {
                 if let Some(m) = &self.material {
                     rs.instance_geometry_set_material_override(inst, m.get_rid());
                 }
-                self.chunks.push(Chunk { inst, mesh, lod: 3, built: [255; 5], dirty: true });
+                self.chunks.push(Chunk { inst, mesh, lod: 3, built: [255; 5], dirty: true, look: 0 });
             }
         }
         true
@@ -121,13 +142,33 @@ impl CaudalTerrain {
         self.material = m;
         let rid = self.material.as_ref().map(|m| m.get_rid()).unwrap_or(Rid::Invalid);
         let mut rs = RenderingServer::singleton();
-        for c in &self.chunks {
+        for c in &mut self.chunks {
+            c.look = 0;
             rs.instance_geometry_set_material_override(c.inst, rid);
         }
+        // La copia del reflejo se rearma con el material que toque.
+        for p in self.proxies.drain(..) {
+            rs.free_rid(p.inst);
+        }
+    }
+
+    /// Material para los bloques sin agua ni arena mojada. Opcional.
+    #[func]
+    fn set_dry_material(&mut self, m: Option<Gd<Material>>) {
+        self.dry = m;
+    }
+
+    /// Material para los bloques secos y lejanos. Opcional.
+    #[func]
+    fn set_far_material(&mut self, m: Option<Gd<Material>>) {
+        self.far = m;
     }
 
     fn free_all(&mut self) {
         let mut rs = RenderingServer::singleton();
+        for p in self.proxies.drain(..) {
+            rs.free_rid(p.inst);
+        }
         for c in self.chunks.drain(..) {
             rs.free_rid(c.inst);
         }
@@ -147,6 +188,9 @@ impl CaudalTerrain {
         let m = n / C;
         for (t, _) in list {
             let (ti, tj) = (*t as usize % tn, *t as usize / tn);
+            if let Some(p) = self.proxies.get_mut(tj * TILE / PC * n.div_ceil(PC) + ti * TILE / PC) {
+                p.dirty = true;
+            }
             let (x0, z0) = (ti * TILE, tj * TILE);
             self.relight(x0.saturating_sub(1), (x0 + TILE + 1).min(n), z0.saturating_sub(1), (z0 + TILE + 1).min(n));
             // La fila que comparte con el bloque anterior también cambia.
@@ -196,6 +240,7 @@ impl CaudalTerrain {
         if self.chunks.is_empty() {
             return;
         }
+        self.mirror();
         let Some(cam) = self.base().get_viewport().and_then(|v| v.get_camera_3d()) else { return };
         let eye = self.base().get_global_transform().affine_inverse() * cam.get_global_transform().origin;
         let m = self.n / C;
@@ -211,6 +256,13 @@ impl CaudalTerrain {
                 let q = (dx * dx + dz * dz + dy.max(0.0).powi(2)).sqrt();
                 let c = &mut self.chunks[j * m + i];
                 let want = lim.iter().filter(|v| q > **v).count() as u8;
+                let wet = self.damp.is_empty() || self.damp[j * m + i];
+                let look = if wet || self.dry.is_none() { 0 } else if self.far.is_some() && q > self.far_distance { 2 } else { 1 };
+                if look != c.look {
+                    c.look = look;
+                    let r = match look { 1 => &self.dry, 2 => &self.far, _ => &self.material };
+                    RenderingServer::singleton().instance_geometry_set_material_override(c.inst, r.as_ref().map(|m| m.get_rid()).unwrap_or(Rid::Invalid));
+                }
                 // Margen para no ir y venir entre dos detalles.
                 if want > c.lod && q > lim[c.lod as usize] * 1.08 || want < c.lod {
                     c.lod = want;
@@ -233,6 +285,93 @@ impl CaudalTerrain {
                 }
             }
         }
+    }
+
+    /// Bloques de la simulación con agua o húmedos. El que toca el borde moja también al de al lado.
+    pub fn set_damp(&mut self, tiles: &[bool]) {
+        let m = self.n / C;
+        let tn = self.n / TILE;
+        if m == 0 || tiles.len() != tn * tn {
+            return;
+        }
+        self.damp.clear();
+        self.damp.resize(m * m, false);
+        let q = (C / TILE) as i32;
+        for j in 0..tn as i32 {
+            for i in 0..tn as i32 {
+                if tiles[(j * tn as i32 + i) as usize] {
+                    for (a, b) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                        let (x, z) = ((i + a).clamp(0, tn as i32 - 1) / q, (j + b).clamp(0, tn as i32 - 1) / q);
+                        self.damp[z as usize * m + x as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Copia de 2 m por paso que solo ve la cámara del espejo. Se rehace de a un bloque.
+    fn mirror(&mut self) {
+        let mut rs = RenderingServer::singleton();
+        if self.mirror_layers == 0 {
+            for p in self.proxies.drain(..) {
+                rs.free_rid(p.inst);
+            }
+            return;
+        }
+        let m = self.n.div_ceil(PC);
+        if self.proxies.is_empty() {
+            let Some(world) = self.base().get_world_3d() else { return };
+            let xf = self.base().get_global_transform();
+            for _ in 0..m * m {
+                let mesh = ArrayMesh::new_gd();
+                let inst = rs.instance_create();
+                rs.instance_set_scenario(inst, world.get_scenario());
+                rs.instance_set_base(inst, mesh.get_rid());
+                rs.instance_set_transform(inst, xf);
+                rs.instance_set_layer_mask(inst, self.mirror_layers);
+                rs.instance_geometry_set_cast_shadows_setting(inst, ShadowCastingSetting::OFF);
+                if let Some(m) = self.dry.as_ref().or(self.material.as_ref()) {
+                    rs.instance_geometry_set_material_override(inst, m.get_rid());
+                }
+                self.proxies.push(Proxy { inst, mesh, dirty: true });
+            }
+            for q in 0..m * m {
+                self.build_proxy(q % m, q / m);
+            }
+        } else if let Some(q) = self.proxies.iter().position(|p| p.dirty) {
+            self.build_proxy(q % m, q / m);
+        }
+    }
+
+    fn build_proxy(&mut self, ci: usize, cj: usize) {
+        let q = PC / PS;
+        let side = q + 1;
+        let (mut v, mut c, mut ix) = (Vec::with_capacity(side * side), Vec::with_capacity(side * side), Vec::with_capacity(q * q * 6));
+        for j in 0..side {
+            for i in 0..side {
+                let (a, b) = (ci * PC + i * PS, cj * PC + j * PS);
+                let k = self.node(a, b);
+                let p = self.at(a, b, k);
+                v.push(Vector3::new(p[0], p[1], p[2]));
+                let w = self.col[k];
+                c.push(Color::from_rgba8(w[0], w[1], w[2], w[3]));
+                if i < q && j < q {
+                    let a = (j * side + i) as i32;
+                    let (b, d, e) = (a + 1, a + side as i32, a + side as i32 + 1);
+                    ix.extend_from_slice(&[a, b, d, b, e, d]);
+                }
+            }
+        }
+        let mut a = VarArray::new();
+        a.resize(ArrayType::MAX.ord() as usize, &Variant::nil());
+        a.set(ArrayType::VERTEX.ord() as usize, &PackedVector3Array::from(v).to_variant());
+        a.set(ArrayType::COLOR.ord() as usize, &PackedColorArray::from(c).to_variant());
+        a.set(ArrayType::INDEX.ord() as usize, &PackedInt32Array::from(ix).to_variant());
+        let m = self.n.div_ceil(PC);
+        let p = &mut self.proxies[cj * m + ci];
+        p.mesh.clear_surfaces();
+        p.mesh.add_surface_from_arrays(PrimitiveType::TRIANGLES, &a);
+        p.dirty = false;
     }
 
     fn node(&self, i: usize, j: usize) -> usize {

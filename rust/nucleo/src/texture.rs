@@ -95,3 +95,46 @@ pub fn detail(size: usize) -> Vec<u8> {
     }
     out
 }
+
+/// Red de luz del fondo. No se dibuja: se calcula. Miles de rayos bajan parejos,
+/// una superficie ondulada los desvía y se cuenta dónde caen; donde se juntan
+/// queda la línea brillante. Las ondas son periódicas, así que la textura repite.
+pub fn caustic(n: usize) -> Vec<u8> {
+    const WAVES: usize = 26;
+    let tau = std::f32::consts::TAU;
+    let mut w = Vec::with_capacity(WAVES);
+    let mut q = 0;
+    while w.len() < WAVES {
+        let (a, b) = (((hash(q, 1, 901) - 0.5) * 15.0).round(), ((hash(q, 2, 902) - 0.5) * 15.0).round());
+        let l = (a * a + b * b).sqrt();
+        if (2.5..7.6).contains(&l) {
+            w.push((a, b, hash(q, 3, 903) * tau, 1.0 / l.powf(1.5)));
+        }
+        q += 1;
+    }
+    let rays = n * 3;
+    let mut acc = vec![0.0f32; n * n];
+    for j in 0..rays {
+        for i in 0..rays {
+            let (x, y) = ((i as f32 + 0.5) / rays as f32, (j as f32 + 0.5) / rays as f32);
+            let (mut gx, mut gy) = (0.0f32, 0.0f32);
+            for (a, b, ph, amp) in &w {
+                let c = (tau * (a * x + b * y) + ph).cos() * amp;
+                gx += a * c;
+                gy += b * c;
+            }
+            let (px, py) = ((x + gx * 0.0135).rem_euclid(1.0) * n as f32, (y + gy * 0.0135).rem_euclid(1.0) * n as f32);
+            // Cada rayo se reparte entre los cuatro puntos vecinos.
+            let (fx, fy) = (px - 0.5, py - 0.5);
+            let (x0, y0) = (fx.floor(), fy.floor());
+            let (tx, ty) = (fx - x0, fy - y0);
+            for (dx, dy, k) in [(0, 0, (1.0 - tx) * (1.0 - ty)), (1, 0, tx * (1.0 - ty)), (0, 1, (1.0 - tx) * ty), (1, 1, tx * ty)] {
+                let a = (x0 as i32 + dx).rem_euclid(n as i32) as usize;
+                let b = (y0 as i32 + dy).rem_euclid(n as i32) as usize;
+                acc[b * n + a] += k;
+            }
+        }
+    }
+    let mean = (rays * rays) as f32 / (n * n) as f32;
+    acc.iter().map(|v| ((1.0 - (-(v / mean) * 0.42).exp()).clamp(0.0, 1.0) * 255.0) as u8).collect()
+}

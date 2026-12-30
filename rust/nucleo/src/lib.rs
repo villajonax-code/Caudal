@@ -7,3 +7,7 @@ pub mod sim;
 pub mod simd;
 pub mod surface;
 pub mod texture;
+pub mod ripple;
+pub mod spray;
+pub mod watermap;
+pub mod state;

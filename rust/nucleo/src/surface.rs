@@ -26,7 +26,14 @@ pub struct Page {
     /// COLOR rgba8 (normal x, normal z, espuma, luz) + UV (corriente) + UV2 (profundidad, cambio)
     pub attr: Vec<u8>,
     pub idx: Vec<u16>,
+    pub kind: u8,
 }
+
+/// Tipo de página: cada una puede llevar su material, y así nadie paga lo que no usa.
+pub const CALM: u8 = 0;
+pub const FALL: u8 = 1;
+/// Tan honda que no se ve el fondo: se dibuja opaca y tapa lo de abajo sin sombrearlo.
+pub const DEEP: u8 = 2;
 
 #[derive(Default, Clone)]
 pub struct Frame {
@@ -35,6 +42,24 @@ pub struct Frame {
     pub verts: usize,
     pub tris: usize,
     pub tiles: usize,
+    pub extra: Extra,
+}
+
+/// Lo que acompaña a la malla cuando se pide: mapa de nivel, ondas finas, gotas y espejo.
+/// Vacío = sin cambios.
+#[derive(Default, Clone)]
+pub struct Extra {
+    pub map: Vec<u8>,
+    pub ripple: Vec<u8>,
+    /// Esquina x, z, lado y fuerza de las ondas finas.
+    pub ripple_area: [f32; 4],
+    pub drops: Vec<f32>,
+    /// Nivel del espejo y su peso (0 = nada que reflejar).
+    pub mirror: [f32; 2],
+    /// Bloques de agua a la vista: centro x, z y alturas extremas.
+    pub tiles: Vec<[f32; 4]>,
+    /// Bloques con agua o húmedos, junto con `map`.
+    pub damp: Vec<bool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +104,11 @@ pub struct Surface {
     scratch: Option<Box<Scratch>>,
     /// Tiempo acumulado: niveles y campos / emisión.
     pub prof: [f64; 3],
+    /// Bloques con agua a la vista en la última malla.
+    pub vis: Vec<u32>,
+    /// Hondura desde la que un bloque entero va en páginas opacas. 0 = nunca.
+    pub opaque: f32,
+    open: [usize; 3],
 }
 
 struct Scratch {
@@ -145,6 +175,9 @@ impl Surface {
             map: vec![-1; 33 * 33],
             scratch: Some(Box::new(Scratch { nodes: [NIL; 17 * 17], vs: [NIL; 33 * 33] })),
             prof: [0.0; 3],
+            vis: Vec::with_capacity(256),
+            opaque: 0.0,
+            open: [usize::MAX; 3],
         }
     }
 
@@ -344,6 +377,7 @@ impl Surface {
         let t0 = std::time::Instant::now();
         let tn = self.tn;
         out.used = 0;
+        self.open = [usize::MAX; 3];
         out.verts = 0;
         out.tris = 0;
         out.tiles = 0;
@@ -367,7 +401,8 @@ impl Surface {
                 self.lods[t] = if dist < view.lod[0] { 0 } else if dist < view.lod[1] { 1 } else if dist < view.lod[2] { 2 } else { 3 };
             }
         }
-        let mut vis: Vec<u32> = Vec::with_capacity(256);
+        let mut vis = std::mem::take(&mut self.vis);
+        vis.clear();
         for t in 0..tn * tn {
             if !s.wet[t] && !self.near[t] {
                 continue;
@@ -430,6 +465,7 @@ impl Surface {
             self.emit(s, t as usize, out);
         }
         self.prof[1] += t0.elapsed().as_secs_f64();
+        self.vis = vis;
         out.verts = out.pages[..out.used].iter().map(|p| p.pos.len() / 3).sum();
         out.tris = out.pages[..out.used].iter().map(|p| p.idx.len() / 3).sum();
         for p in out.pages.iter_mut().skip(out.used) {
@@ -528,64 +564,94 @@ impl Surface {
                 }
             }
         }
-        // Página con lugar.
-        if out.used == 0 || out.pages[out.used - 1].pos.len() / 3 + side * side > PAGE_VERTS
-            || out.pages[out.used - 1].idx.len() + m * m * 6 > PAGE_INDEX {
-            if out.pages.len() == out.used {
-                out.pages.push(Page::default());
+        // De qué tipo es el bloque.
+        let (mut low, mut steep, mut foam) = (f32::MAX, 0.0f32, 0.0f32);
+        for k in 0..side * side {
+            if ok[k] {
+                let v = &vs[k];
+                if v.d > 0.0 {
+                    steep = steep.max(v.nx * v.nx + v.nz * v.nz);
+                }
+                low = low.min(v.d);
+                foam = foam.max(v.foam);
+            } else {
+                low = 0.0;
             }
-            let p = &mut out.pages[out.used];
-            p.pos.clear();
-            p.attr.clear();
-            p.idx.clear();
-            out.used += 1;
         }
-        let page = &mut out.pages[out.used - 1];
-        self.map[..side * side].fill(-1);
-        let map = &mut self.map;
-        let dx = self.dx;
-        let mut put = |k: usize, page: &mut Page| -> u16 {
-            if map[k] >= 0 {
-                return map[k] as u16;
+        // El lomo de una ola es empinado y no es cascada: hace falta que el suelo caiga y
+        // que la lámina sea fina. En un cráter bajo el agua el suelo cae, pero hay hondura.
+        let kind = if steep > 0.24 && s.fall.steep[t] && low < 0.9 { FALL } else if self.opaque > 0.0 && low > self.opaque && foam < 0.58 { DEEP } else { CALM };
+        // Un bloque playo puede tener una parte honda: esos cuadros van aparte, opacos, para
+        // que tapen al suelo de abajo. En el límite los dos materiales dan el mismo color.
+        let sunk = |k: usize| ok[k] && vs[k].d > self.opaque && vs[k].foam < 0.58;
+        let split = kind == CALM && self.opaque > 0.0 && (0..side * side).any(sunk);
+        for part in 0..if split { 2 } else { 1 } {
+            let kind = if part == 1 { DEEP } else { kind };
+            // Página con lugar.
+            let cur = self.open[kind as usize];
+            if cur == usize::MAX || out.pages[cur].pos.len() / 3 + side * side > PAGE_VERTS
+                || out.pages[cur].idx.len() + m * m * 6 > PAGE_INDEX {
+                if out.pages.len() == out.used {
+                    out.pages.push(Page::default());
+                }
+                let p = &mut out.pages[out.used];
+                p.pos.clear();
+                p.attr.clear();
+                p.idx.clear();
+                p.kind = kind;
+                self.open[kind as usize] = out.used;
+                out.used += 1;
             }
-            let id = (page.pos.len() / 3) as u16;
-            map[k] = id as i32;
-            let v = &vs[k];
-            let (i, j) = (k % side, k / side);
-            let lim = (n as f32 - 0.5) * dx;
-            // Raíz con signo: más precisión cerca de cero, donde se nota.
-            let e = |q: f32| ((q.signum() * q.abs().sqrt() * 0.5 + 0.5) * 255.0 + 0.5) as u8;
-            let x = (((bx + i * st) as f32 * 0.5 + 0.5) * dx).min(lim);
-            let z = (((bz + j * st) as f32 * 0.5 + 0.5) * dx).min(lim);
-            page.pos.extend_from_slice(&[x + v.ox, v.y, z + v.oz]);
-            let mut o = [0u8; ATTR_STRIDE];
-            o[0] = e(v.nx);
-            o[1] = e(v.nz);
-            o[2] = (v.foam.clamp(0.0, 1.0) * 255.0) as u8;
-            o[3] = (v.light.clamp(0.0, 1.0) * 255.0) as u8;
-            o[4..8].copy_from_slice(&v.u.to_le_bytes());
-            o[8..12].copy_from_slice(&v.v.to_le_bytes());
-            o[12..16].copy_from_slice(&v.d.to_le_bytes());
-            o[16..20].copy_from_slice(&v.dh.to_le_bytes());
-            page.attr.extend_from_slice(&o);
-            id
-        };
-        for j in 0..m {
-            for i in 0..m {
-                let a = j * side + i;
-                let (b, c, d) = (a + 1, a + side, a + side + 1);
-                let (ci, cj) = if st == 1 { (i / 2, j / 2) } else { (i, j) };
-                if !live[cj * cm + ci] || vs[a].d.max(vs[b].d).max(vs[c].d).max(vs[d].d) <= 0.0 {
-                    continue;
+            let page = &mut out.pages[self.open[kind as usize]];
+            self.map[..side * side].fill(-1);
+            let map = &mut self.map;
+            let dx = self.dx;
+            let mut put = |k: usize, page: &mut Page| -> u16 {
+                if map[k] >= 0 {
+                    return map[k] as u16;
                 }
-                // Diagonal b-c, igual que el terreno. Caras hacia arriba.
-                if vs[a].d.max(vs[b].d).max(vs[c].d) > 0.0 {
-                    let q = [put(a, page), put(b, page), put(c, page)];
-                    page.idx.extend_from_slice(&q);
-                }
-                if vs[b].d.max(vs[c].d).max(vs[d].d) > 0.0 {
-                    let q = [put(b, page), put(d, page), put(c, page)];
-                    page.idx.extend_from_slice(&q);
+                let id = (page.pos.len() / 3) as u16;
+                map[k] = id as i32;
+                let v = &vs[k];
+                let (i, j) = (k % side, k / side);
+                let lim = (n as f32 - 0.5) * dx;
+                // Raíz con signo: más precisión cerca de cero, donde se nota.
+                let e = |q: f32| ((q.signum() * q.abs().sqrt() * 0.5 + 0.5) * 255.0 + 0.5) as u8;
+                let x = (((bx + i * st) as f32 * 0.5 + 0.5) * dx).min(lim);
+                let z = (((bz + j * st) as f32 * 0.5 + 0.5) * dx).min(lim);
+                page.pos.extend_from_slice(&[x + v.ox, v.y, z + v.oz]);
+                let mut o = [0u8; ATTR_STRIDE];
+                o[0] = e(v.nx);
+                o[1] = e(v.nz);
+                o[2] = (v.foam.clamp(0.0, 1.0) * 255.0) as u8;
+                o[3] = (v.light.clamp(0.0, 1.0) * 255.0) as u8;
+                o[4..8].copy_from_slice(&v.u.to_le_bytes());
+                o[8..12].copy_from_slice(&v.v.to_le_bytes());
+                o[12..16].copy_from_slice(&v.d.to_le_bytes());
+                o[16..20].copy_from_slice(&v.dh.to_le_bytes());
+                page.attr.extend_from_slice(&o);
+                id
+            };
+            for j in 0..m {
+                for i in 0..m {
+                    let a = j * side + i;
+                    let (b, c, d) = (a + 1, a + side, a + side + 1);
+                    if split && (sunk(a) && sunk(b) && sunk(c) && sunk(d)) != (part == 1) {
+                        continue;
+                    }
+                    let (ci, cj) = if st == 1 { (i / 2, j / 2) } else { (i, j) };
+                    if !live[cj * cm + ci] || vs[a].d.max(vs[b].d).max(vs[c].d).max(vs[d].d) <= 0.0 {
+                        continue;
+                    }
+                    // Diagonal b-c, igual que el terreno. Caras hacia arriba.
+                    if vs[a].d.max(vs[b].d).max(vs[c].d) > 0.0 {
+                        let q = [put(a, page), put(b, page), put(c, page)];
+                        page.idx.extend_from_slice(&q);
+                    }
+                    if vs[b].d.max(vs[c].d).max(vs[d].d) > 0.0 {
+                        let q = [put(b, page), put(d, page), put(c, page)];
+                        page.idx.extend_from_slice(&q);
+                    }
                 }
             }
         }

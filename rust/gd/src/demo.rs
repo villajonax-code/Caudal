@@ -61,7 +61,7 @@ impl CaudalValley {
     /// Mar de afuera del mapa, hasta el horizonte, a la altura 0. Usa el mismo shader
     /// que el agua simulada y las mismas olas que entran por el borde.
     #[func]
-    fn ocean(&self) -> VarArray {
+    fn ocean(&self, deep: bool) -> VarArray {
         let w = self.w.as_ref().unwrap();
         // Donde termina la malla del agua simulada.
         let s = (N as f32 - 0.5) * DX;
@@ -97,13 +97,17 @@ impl CaudalValley {
                 if [a, b, d, e].iter().all(|k| uv2[*k as usize].x < 0.0) {
                     continue;
                 }
+                // Donde no se ve el fondo va aparte, opaco.
+                if [a, b, d, e].iter().all(|k| uv2[*k as usize].x > 4.2) != deep {
+                    continue;
+                }
                 ix.extend_from_slice(&[a, b, d, b, e, d]);
             }
         }
         // Faldón contra el borde: si las olas de los dos lados difieren unos centímetros,
         // en la ranura se ve agua y no el fondo.
         let e = g.iter().position(|q| *q == s).unwrap();
-        for side in 0..2 {
+        for side in 0..if deep { 0 } else { 2 } {
             for i in 0..e {
                 let q = |i: usize| if side == 0 { e * m + i } else { i * m + e };
                 let (a, b) = (q(i), q(i + 1));

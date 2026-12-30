@@ -8,6 +8,7 @@ use crate::sim::{Sim, G, TILE};
 
 /// Lo más que se despega de la pared, m.
 const REACH: f32 = 3.2;
+const HITS: usize = 96;
 
 #[derive(Default)]
 pub struct Falls {
@@ -25,6 +26,9 @@ pub struct Falls {
     pub on: Vec<bool>,
     /// Potencia de la caída por bloque (m3/s por metro de salto) y su centro.
     pub power: Vec<[f32; 4]>,
+    /// Puntos donde el agua que cae pega en la poza: x, y, z y fuerza. Se renuevan solos.
+    pub hits: Vec<[f32; 4]>,
+    hits_n: Vec<[f32; 4]>,
 }
 
 impl Falls {
@@ -33,6 +37,7 @@ impl Falls {
         let mut s = Falls {
             ox: f(), oz: f(), drop: f(), run: f(), sx: f(), sz: f(),
             steep: vec![false; tn * tn], on: vec![false; tn * tn], power: vec![[0.0; 4]; tn * tn],
+            hits: Vec::with_capacity(HITS), hits_n: Vec::with_capacity(HITS),
         };
         for t in 0..tn * tn {
             s.steep[t] = is_steep(z, n, tn, t);
@@ -46,6 +51,7 @@ impl Falls {
         }
         self.on.fill(false);
         self.power.fill([0.0; 4]);
+        self.hits.clear();
     }
 }
 
@@ -72,6 +78,7 @@ impl Sim {
     pub(crate) fn falls_pass(&mut self, dt: f32) {
         let (n, tn, dx) = (self.n, self.tn, self.dx);
         let mut f = std::mem::take(&mut self.fall);
+        f.hits_n.clear();
         let time = self.step_count as f32 / 60.0;
         for q in 0..self.list.len() {
             let t = self.list[q] as usize;
@@ -180,6 +187,12 @@ impl Sim {
                     let hit = l0 * (1.0 - fallw);
                     if hit > 0.6 && h > 0.3 {
                         let a = hit.sqrt().min(3.5);
+                        // Si hay más golpes que lugar, se saltean parejo.
+                        if f.hits_n.len() < HITS && (k + self.step_count as usize) % 3 == 0 {
+                            // La lámina está corrida: las gotas nacen donde se la ve pegar.
+                            let (hx, hz) = (up(&f.ox) + dx1 * 0.4, up(&f.oz) + dz1 * 0.4);
+                            f.hits_n.push([(i as f32 + 0.5) * dx + hx, self.eta[k], (j as f32 + 0.5) * dx + hz, a]);
+                        }
                         let ph = (i * 7 + j * 13) as f32;
                         let s1 = (time * 6.1 + ph * 1.7).sin() + (time * 9.7 + ph * 0.61).sin();
                         let s2 = (time * 7.3 + ph * 2.3).sin() + (time * 8.9 + ph * 0.37).sin();
@@ -203,6 +216,7 @@ impl Sim {
                 f.power[t] = [0.0; 4];
             }
         }
+        std::mem::swap(&mut f.hits, &mut f.hits_n);
         self.fall = f;
     }
 }
